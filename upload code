@@ -1,0 +1,233 @@
+#include <ESP8266WiFi.h>
+#include <PubSubClient.h>
+#include <DHT.h>
+
+// ===== Soil Moisture Config =====
+#define MOISTURE_PIN A0
+#define DRY_ADC 1023
+#define WET_ADC 0
+
+// ========= WiFi =========
+const char* WIFI_SSID = "Mk_saw";
+const char* WIFI_PASS = "Jaimaa@2294";
+
+// ========= MQTT =========
+const char* MQTT_HOST = "broker.hivemq.com";
+const uint16_t MQTT_PORT = 1883;
+
+// Topics
+const char* T_CMD   = "lab/relay/cmd";
+const char* T_STATE = "lab/relay/state";
+const char* T_PIR   = "lab/pir/state";
+const char* T_AVAIL = "lab/relay/availability";
+const char* T_TEMP  = "lab/dht/temperature";
+const char* T_HUM   = "lab/dht/humidity";
+const char* T_SOIL  = "lab/moisture";
+
+// Pins (NodeMCU)
+#define PIN_PIR     12   // D6
+#define PIN_RELAY   13   // D7
+#define PIN_BUZZER  0    // D3
+#define PIN_DHT     5    // D1
+
+#define DHTTYPE DHT11
+DHT dht(PIN_DHT, DHTTYPE);
+
+// Timers
+const unsigned long RELAY_ON_TIME = 5000;
+const unsigned long BUZZER_TIME   = 5000;
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+enum Mode { MODE_AUTO, MODE_MANUAL };
+Mode mode = MODE_AUTO;
+
+bool relayOnState = false;
+unsigned long relayTimer = 0;
+
+// ===== PIR & BUZZER FLAGS =====
+volatile bool pirInterruptFlag = false;
+bool buzzerActive = false;
+unsigned long buzzerTimer = 0;
+
+// ===== Buzzer =====
+void buzzerOn()  { digitalWrite(PIN_BUZZER, HIGH); }
+void buzzerOff() { digitalWrite(PIN_BUZZER, LOW); }
+
+void beep(uint8_t times) {
+  for (uint8_t i = 0; i < times; i++) {
+    buzzerOn(); delay(150);
+    buzzerOff(); delay(150);
+  }
+}
+
+// ===== Relay =====
+void relayOn() {
+  digitalWrite(PIN_RELAY, HIGH);
+  relayOnState = true;
+}
+void relayOff() {
+  digitalWrite(PIN_RELAY, LOW);
+  relayOnState = false;
+}
+
+// ===== PIR ISR =====
+ICACHE_RAM_ATTR void pirISR() {
+  pirInterruptFlag = true;
+}
+
+// ===== MQTT Helpers =====
+void publishState() {
+  client.publish(T_STATE, relayOnState ? "ON" : "OFF", true);
+}
+void publishPIR(bool s) {
+  client.publish(T_PIR, s ? "1" : "0", true);
+}
+void setAvailability(const char* s) {
+  client.publish(T_AVAIL, s, true);
+}
+
+// ===== MQTT Command =====
+void handleCommand(const String& cmd) {
+  String c = cmd;
+  c.trim(); c.toUpperCase();
+
+  Serial.print("MQTT CMD: ");
+  Serial.println(c);
+
+  if (c == "ON") {
+    mode = MODE_MANUAL;
+    relayOn(); buzzerOn();
+  }
+  else if (c == "OFF") {
+    mode = MODE_MANUAL;
+    relayOff(); buzzerOff();
+  }
+  else if (c == "AUTO")   mode = MODE_AUTO;
+  else if (c == "MANUAL") mode = MODE_MANUAL;
+
+  publishState();
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  handleCommand(msg);
+}
+
+// ===== WiFi & MQTT =====
+void connectWiFi() {
+  Serial.print("Connecting WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi Connected");
+}
+
+bool connectMQTT() {
+  client.setServer(MQTT_HOST, MQTT_PORT);
+  client.setCallback(mqttCallback);
+
+  String cid = "esp8266-" + String(ESP.getChipId());
+  if (client.connect(cid.c_str(), nullptr, nullptr,
+                     T_AVAIL, 1, true, "offline")) {
+
+    Serial.println("MQTT Connected");
+    setAvailability("online");
+    client.subscribe(T_CMD);
+    publishState();
+
+    beep(2);   // ✅ Internet connected
+    return true;
+  }
+  return false;
+}
+
+// ===== SETUP =====
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  pinMode(PIN_PIR, INPUT);
+  pinMode(PIN_RELAY, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  buzzerOff();
+  relayOff();
+  dht.begin();
+
+  Serial.println("\n=== DEVICE POWER ON ===");
+  beep(3);    // ✅ Power ON indication
+
+  attachInterrupt(digitalPinToInterrupt(PIN_PIR), pirISR, RISING);
+
+  connectWiFi();
+  connectMQTT();
+}
+
+// ===== LOOP =====
+void loop() {
+  if (!client.connected()) connectMQTT();
+  client.loop();
+
+  // ===== PIR DETECT =====
+  if (pirInterruptFlag) {
+    pirInterruptFlag = false;
+
+    Serial.println("🚶 PIR MOTION DETECTED");
+    publishPIR(true);
+
+    // ✅ Buzzer always 5 sec
+    buzzerOn();
+    buzzerTimer = millis();
+    buzzerActive = true;
+
+    // ✅ Relay AUTO mode
+    if (mode == MODE_AUTO) {
+      relayOn();
+      relayTimer = millis() + RELAY_ON_TIME;
+      publishState();
+    }
+  }
+
+  // ===== Buzzer OFF after 5 sec =====
+  if (buzzerActive && millis() - buzzerTimer >= BUZZER_TIME) {
+    buzzerOff();
+    buzzerActive = false;
+    publishPIR(false);
+    Serial.println("🔕 Buzzer OFF");
+  }
+
+  // ===== Relay Timer =====
+  if (relayOnState && millis() > relayTimer) {
+    relayOff();
+    publishState();
+  }
+
+  // ===== Sensors =====
+  static unsigned long lastSensorTime = 0;
+  if (millis() - lastSensorTime > 3000) {
+    lastSensorTime = millis();
+
+    int adc = analogRead(MOISTURE_PIN);
+    int moisture = map(adc, DRY_ADC, WET_ADC, 0, 100);
+    moisture = constrain(moisture, 0, 100);
+
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+
+    Serial.println("----- SENSOR DATA -----");
+    Serial.print("ADC: "); Serial.println(adc);
+    Serial.print("Soil: "); Serial.print(moisture); Serial.println(" %");
+    Serial.print("Temp: "); Serial.print(t); Serial.println(" °C");
+    Serial.print("Hum: "); Serial.print(h); Serial.println(" %");
+    Serial.println("-----------------------");
+
+    client.publish(T_SOIL, String(moisture).c_str(), true);
+    client.publish(T_TEMP, String(t).c_str(), true);
+    client.publish(T_HUM, String(h).c_str(), true);
+  }
+}
